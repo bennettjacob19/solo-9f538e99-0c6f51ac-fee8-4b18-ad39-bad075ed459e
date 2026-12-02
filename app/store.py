@@ -1,10 +1,23 @@
 """Durable store for a fixed-length virtual disk, byte-range leases and handoffs.
 
 All state changes happen inside one ``BEGIN IMMEDIATE`` SQLite transaction.
-The disk image is a plain file; its bytes are only written after SQLite has
-taken the write lock and fsynced the image, and the corresponding operation
-record commits in the same transaction.  That keeps the lease map, the handoff
-ledger and the disk image consistent across restarts.
+The disk image is a plain file, so a write cannot be made atomic with a SQLite
+commit by itself.  Every operation that changes disk bytes therefore follows a
+three-step undo-journal protocol:
+
+1. *intent* — inside a committed transaction, append a ``journal`` row holding
+   the **original bytes** and the intended payload;
+2. *apply* — write the payload to ``disk.img`` and fsync it;
+3. *commit* — in one transaction, store the operation's result and delete the
+   journal row.
+
+If the process dies before step 3 commits, the journal row survives and the
+next start restores the original bytes in full, drops the row, and leaves no
+result: the write never happened and can be retried with the same request id.
+If step 3 commits, the row and the result appear/disappear together, so the
+new bytes and the original answer are both kept.  Restoring is a full-range
+overwrite of the original bytes, so a crash *during recovery* simply repeats
+the same restore on the next start.
 
 Lease semantics
 ---------------
@@ -34,7 +47,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 class StoreError(Exception):
@@ -155,6 +168,19 @@ CREATE TABLE IF NOT EXISTS lease_requests (
     result       TEXT NOT NULL,            -- cached JSON response
     created_at   REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS journal (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    op           TEXT NOT NULL,            -- write | hold
+    request_id   TEXT NOT NULL,
+    lease_id     INTEGER NOT NULL,
+    lo           INTEGER NOT NULL,
+    hi           INTEGER NOT NULL,
+    original     BLOB NOT NULL,            -- bytes before the pending change
+    payload      BLOB NOT NULL,            -- bytes the operation wanted to put
+    result       TEXT NOT NULL,            -- result to commit once applied
+    created_at   REAL NOT NULL,
+    UNIQUE(op, request_id)
+);
 CREATE INDEX IF NOT EXISTS leases_client ON leases(client_id, status);
 """
 
@@ -171,6 +197,7 @@ class Store:
                 os.makedirs(parent, exist_ok=True)
         self._init_disk()
         self._init_db()
+        self._recover()
 
     # ------------------------------------------------------------------ setup
     def _init_disk(self) -> None:
@@ -342,6 +369,167 @@ class Store:
         with open(self.disk_path, "rb") as fh:
             fh.seek(lo)
             return fh.read(length)
+
+    # ------------------------------------------------------------- recovery
+    def _fsync_dir(self) -> None:
+        """Make a rename/create durable on the directory entry (best effort)."""
+        directory = os.path.dirname(self.disk_path) or "."
+        try:
+            fd = os.open(directory, os.O_RDONLY)
+        except OSError:  # pragma: no cover - e.g. exotic filesystems
+            return
+        try:
+            os.fsync(fd)
+        except OSError:  # pragma: no cover
+            pass
+        finally:
+            os.close(fd)
+
+    def _undo_row(self, conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+        """Restore one journaled range to its original bytes and drop the row.
+
+        Writing the *entire* recorded original range makes the restore
+        idempotent: if the process dies halfway through, the next attempt
+        rewrites the same bytes.  The row is deleted in the caller's
+        transaction, so restore + forget commit together.
+        """
+        self._write_disk(int(row["lo"]), bytes(row["original"]))
+        conn.execute("DELETE FROM journal WHERE id=?", (row["id"],))
+
+    def _recover(self) -> None:
+        """Undo every journaled write that never reached its commit step.
+
+        A journal row means "the disk may hold some or all of this payload,
+        but the operation was never acknowledged".  Rewriting the recorded
+        original bytes over the whole range restores the pre-write image
+        exactly; deleting the row in the same transaction means a crash in the
+        middle of recovery just repeats this on the next start.  Committed
+        operations had their journal row removed in the same transaction that
+        stored their result, so they are never touched here.
+        """
+        with self._lock:
+            while True:
+                with self._tx() as conn:
+                    row = conn.execute(
+                        "SELECT * FROM journal ORDER BY id LIMIT 1"
+                    ).fetchone()
+                    if row is None:
+                        return
+                    self._undo_row(conn, row)
+
+    def _journal(
+        self,
+        conn: sqlite3.Connection,
+        op: str,
+        request_id: str,
+        lease_id: int,
+        lo: int,
+        hi: int,
+        payload: bytes,
+        result: dict[str, Any],
+    ) -> None:
+        """Record the undo image and intent inside the caller's transaction.
+
+        The result is stored in the row so the commit step can record exactly
+        what the caller was promised.  ``synchronous=FULL`` makes the row
+        durable on commit, before any byte lands on the image.  A stale row
+        for the same request (an earlier attempt that failed to commit and
+        never got recovered because the process stayed up) is restored and
+        replaced first, so a plain retry is always allowed.
+        """
+        stale = conn.execute(
+            "SELECT * FROM journal WHERE op=? AND request_id=?",
+            (op, request_id),
+        ).fetchone()
+        if stale is not None:
+            self._undo_row(conn, stale)
+        original = self._read_disk(lo, hi - lo)
+        if len(original) != hi - lo:  # pragma: no cover - image size checked
+            raise RuntimeError("disk image shorter than the declared range")
+        conn.execute(
+            "INSERT INTO journal(op, request_id, lease_id, lo, hi, original, "
+            "payload, result, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                op,
+                request_id,
+                lease_id,
+                lo,
+                hi,
+                sqlite3.Binary(original),
+                sqlite3.Binary(payload),
+                json.dumps(result),
+                time.time(),
+            ),
+        )
+
+    def _apply_and_commit(
+        self,
+        op: str,
+        request_id: str,
+        record: Callable[[sqlite3.Connection, dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        """Apply the journaled payload, then commit the result and drop the row.
+
+        Called after the intent transaction committed.  The image write is
+        fsynced before the database transaction commits.  If applying fails
+        the original bytes are put back at once; if the process dies instead,
+        the journal row survives and :meth:`_recover` restores them on the
+        next start — either way the operation never happened.
+        """
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM journal WHERE op=? AND request_id=?",
+                    (op, request_id),
+                ).fetchone()
+                if row is None:  # pragma: no cover - callers just inserted it
+                    raise RuntimeError("journal row missing for apply")
+                result = json.loads(row["result"])
+                lo = int(row["lo"])
+                original = bytes(row["original"])
+                try:
+                    self._write_disk(lo, bytes(row["payload"]))
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        record(conn, result)
+                        conn.execute(
+                            "DELETE FROM journal WHERE op=? AND request_id=?",
+                            (op, request_id),
+                        )
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        try:
+                            conn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        raise
+                except BaseException:
+                    # COMMIT may have failed *after* actually landing.  Only
+                    # restore when the journal row is still there; if it is
+                    # gone the result was committed and the new bytes stand.
+                    if self._journal_pending(op, request_id):
+                        try:
+                            self._write_disk(lo, original)
+                        except Exception:
+                            pass  # _recover repeats it on next start
+                    else:
+                        return result
+                    raise
+                return result
+            finally:
+                conn.close()
+
+    def _journal_pending(self, op: str, request_id: str) -> bool:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM journal WHERE op=? AND request_id=?",
+                (op, request_id),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
 
     # ---------------------------------------------------------------- leases
     def acquire(
@@ -589,28 +777,48 @@ class Store:
             raise BadRequest("request_id is required")
         self._check_range(lo, hi)
         payload = self._payload(lo, hi, body)
-        with self._tx() as conn:
-            prior = conn.execute(
-                "SELECT * FROM write_ops WHERE request_id=?", (request_id,)
-            ).fetchone()
-            if prior is not None:
-                result = json.loads(prior["result"])
-                result["replayed"] = True
-                return result
+        # One lock across intent + image write + result commit: between the
+        # intent transaction and the apply step no other thread may land bytes
+        # in (or overlapping) this range, or the undo image could clobber a
+        # newer write.
+        with self._lock:
+            # If an earlier apply failed but the process stayed up, finish
+            # undoing it before any new bytes overwrite the journaled range.
+            self._recover()
+            with self._tx() as conn:
+                prior = conn.execute(
+                    "SELECT * FROM write_ops WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if prior is not None:
+                    result = json.loads(prior["result"])
+                    result["replayed"] = True
+                    return result
 
-            lease = self._require_live_lease(conn, lease_id)
-            if not self._exclusive(conn, lease, lo, hi):
-                result = {
-                    "replayed": False,
-                    "request_id": request_id,
-                    "lease_id": lease_id,
-                    "range": [lo, hi],
-                    "status": "rejected",
-                    "reason": self._outside_reason(conn, lease, lo, hi),
-                    "lease": lease.as_dict(),
-                }
-            else:
-                self._write_disk(lo, payload)
+                lease = self._require_live_lease(conn, lease_id)
+                if not self._exclusive(conn, lease, lo, hi):
+                    result = {
+                        "replayed": False,
+                        "request_id": request_id,
+                        "lease_id": lease_id,
+                        "range": [lo, hi],
+                        "status": "rejected",
+                        "reason": self._outside_reason(conn, lease, lo, hi),
+                        "lease": lease.as_dict(),
+                    }
+                    conn.execute(
+                        "INSERT INTO write_ops(request_id, lease_id, lo, hi, "
+                        "result, created_at) VALUES(?,?,?,?,?,?)",
+                        (
+                            request_id,
+                            lease_id,
+                            lo,
+                            hi,
+                            json.dumps(result),
+                            time.time(),
+                        ),
+                    )
+                    return result
+
                 result = {
                     "replayed": False,
                     "request_id": request_id,
@@ -620,19 +828,19 @@ class Store:
                     "reason": None,
                     "lease": lease.as_dict(),
                 }
-            conn.execute(
-                "INSERT INTO write_ops(request_id, lease_id, lo, hi, result, "
-                "created_at) VALUES(?,?,?,?,?,?)",
-                (
-                    request_id,
-                    lease_id,
-                    lo,
-                    hi,
-                    json.dumps(result),
-                    time.time(),
-                ),
-            )
-            return result
+                # Intent commits here; the payload lands on disk only after.
+                self._journal(
+                    conn, "write", request_id, lease_id, lo, hi, payload, result
+                )
+
+            def record(c: sqlite3.Connection, res: dict[str, Any]) -> None:
+                c.execute(
+                    "INSERT INTO write_ops(request_id, lease_id, lo, hi, result, "
+                    "created_at) VALUES(?,?,?,?,?,?)",
+                    (request_id, lease_id, lo, hi, json.dumps(res), time.time()),
+                )
+
+            return self._apply_and_commit("write", request_id, record)
 
     def _outside_reason(
         self, conn: sqlite3.Connection, lease: LeaseView, lo: int, hi: int
@@ -737,21 +945,40 @@ class Store:
             }
 
     def continue_hold(self, request_id: str) -> dict[str, Any]:
-        with self._tx() as conn:
-            row = conn.execute(
-                "SELECT * FROM holds WHERE request_id=?", (request_id,)
-            ).fetchone()
-            if row is None:
-                raise NotFound(f"no held write {request_id}")
-            if row["result"] is not None:
-                result = json.loads(row["result"])
-                result["replayed"] = True
-                return result
+        # Hold the process lock across intent → image write → commit so no
+        # other writer can slip bytes under the undo image while it is
+        # pending, and so a retried continue cannot race its own recovery.
+        with self._lock:
+            self._recover()
+            with self._tx() as conn:
+                row = conn.execute(
+                    "SELECT * FROM holds WHERE request_id=?", (request_id,)
+                ).fetchone()
+                if row is None:
+                    raise NotFound(f"no held write {request_id}")
+                if row["result"] is not None:
+                    result = json.loads(row["result"])
+                    result["replayed"] = True
+                    return result
 
-            lo, hi = row["lo"], row["hi"]
-            lease = self._get_lease(conn, row["lease_id"])
-            if self._exclusive(conn, lease, lo, hi):
-                self._write_disk(lo, row["payload"])
+                lo, hi = row["lo"], row["hi"]
+                lease = self._get_lease(conn, row["lease_id"])
+                if not self._exclusive(conn, lease, lo, hi):
+                    result = {
+                        "replayed": False,
+                        "request_id": request_id,
+                        "lease_id": lease.lease_id,
+                        "range": [lo, hi],
+                        "status": "returned",
+                        "reason": self._outside_reason(conn, lease, lo, hi),
+                        "lease": lease.as_dict(),
+                    }
+                    conn.execute(
+                        "UPDATE holds SET result=? WHERE request_id=?",
+                        (json.dumps(result), request_id),
+                    )
+                    return result
+
                 result = {
                     "replayed": False,
                     "request_id": request_id,
@@ -761,21 +988,27 @@ class Store:
                     "reason": None,
                     "lease": lease.as_dict(),
                 }
-            else:
-                result = {
-                    "replayed": False,
-                    "request_id": request_id,
-                    "lease_id": lease.lease_id,
-                    "range": [lo, hi],
-                    "status": "returned",
-                    "reason": self._outside_reason(conn, lease, lo, hi),
-                    "lease": lease.as_dict(),
-                }
-            conn.execute(
-                "UPDATE holds SET result=? WHERE request_id=?",
-                (json.dumps(result), request_id),
-            )
-            return result
+                # The hold's payload was stored at hold time; journal the
+                # bytes currently on disk so an interrupted continue can be
+                # undone.
+                self._journal(
+                    conn,
+                    "hold",
+                    request_id,
+                    lease.lease_id,
+                    lo,
+                    hi,
+                    bytes(row["payload"]),
+                    result,
+                )
+
+            def record(c: sqlite3.Connection, res: dict[str, Any]) -> None:
+                c.execute(
+                    "UPDATE holds SET result=? WHERE request_id=?",
+                    (json.dumps(res), request_id),
+                )
+
+            return self._apply_and_commit("hold", request_id, record)
 
     # ------------------------------------------------------------- snapshots
     def history(self, seq: int | None = None) -> dict[str, Any]:
@@ -844,7 +1077,10 @@ class Store:
     # ---------------------------------------------------------------- status
     def dump(self, lo: Any, hi: Any) -> dict[str, Any]:
         self._check_range(lo, hi)
-        data = self._read_disk(lo, hi - lo)
+        # Take the process lock so a read never observes bytes midway through
+        # an apply or a rollback.
+        with self._lock:
+            data = self._read_disk(lo, hi - lo)
         return {
             "lo": lo,
             "hi": hi,
@@ -885,6 +1121,12 @@ class Store:
                 "active_span": list(span) if span else None,
                 "handoffs": handoffs,
                 "held": held,
+                # Journal rows are only visible to a live process while an
+                # operation is between its durable intent and its commit; a
+                # nonzero value after startup would mean recovery was skipped.
+                "pending_recovery": int(
+                    conn.execute("SELECT COUNT(*) AS n FROM journal").fetchone()["n"]
+                ),
             }
             if span:
                 tail = self._read_disk(span[0], span[1] - span[0])

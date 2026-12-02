@@ -68,6 +68,12 @@
     const tbody = $("#lease-table tbody");
     tbody.innerHTML = "";
     const active = data.leases.filter((l) => l.status === "active");
+    if (data.pending_recovery) {
+      const tr = document.createElement("tr");
+      tr.className = "warnrow";
+      tr.innerHTML = `<td colspan="5">有 ${data.pending_recovery} 笔写入等待恢复，盘面暂不开放</td>`;
+      tbody.appendChild(tr);
+    }
     for (const l of [...data.leases].reverse().slice(0, 30)) {
       const tr = document.createElement("tr");
       if (l.status !== "active") tr.className = "dim";

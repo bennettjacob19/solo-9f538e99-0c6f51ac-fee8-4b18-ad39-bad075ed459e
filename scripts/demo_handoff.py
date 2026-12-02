@@ -147,6 +147,7 @@ def main() -> None:
     )
     print("handoff ledger:", state["handoffs"])
     print("handoff lookup by request id:", call("GET", "/api/handoffs/demo-handoff"))
+    print("pending recovery:", state.get("pending_recovery"), "(0 = 无需恢复)")
 
 
 if __name__ == "__main__":

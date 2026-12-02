@@ -137,6 +137,7 @@ input[type="checkbox"] { width: auto; }
 .out.ok { color: var(--ok); border-color: rgba(52, 211, 153, 0.5); }
 .out.bad { color: var(--bad); border-color: rgba(248, 113, 113, 0.5); }
 .out.warn { color: var(--warn); border-color: rgba(251, 191, 36, 0.5); }
+tr.warnrow td { color: var(--warn); }
 
 .tail { margin-top: 0.6rem; font-size: 0.75rem; color: var(--muted); white-space: pre-wrap; }
 
